@@ -161,3 +161,35 @@ func TestDeleteVMDoesNotBlockOnSlowShutdownScript(t *testing.T) {
 	require.True(t, vm.stopped.Load())
 	require.True(t, vm.deleted.Load())
 }
+
+// TestCloseRunsShutdownScriptsBeforeStoppingAndDeleting covers a worker exiting: it deletes
+// every VM through Close, and each running VM's shutdown script must run first, side by side.
+func TestCloseRunsShutdownScriptsBeforeStoppingAndDeleting(t *testing.T) {
+	worker := &Worker{vmm: vmmanager.New(), logger: zap.NewNop().Sugar()}
+
+	var vms []*shutdownScriptTestVM
+	for _, name := range []string{"vm-a", "vm-b"} {
+		vm := &shutdownScriptTestVM{
+			resource: v1.VM{
+				Meta:           v1.Meta{Name: name},
+				ShutdownScript: &v1.VMScript{ScriptContent: "echo bye"},
+			},
+			running:             true,
+			shutdownScriptDelay: 500 * time.Millisecond,
+		}
+		worker.vmm.Put(vm.OnDiskName(), vm)
+		vms = append(vms, vm)
+	}
+
+	start := time.Now()
+	require.NoError(t, worker.Close())
+	require.Less(t, time.Since(start), 900*time.Millisecond, "shutdown scripts must run side by side")
+
+	for _, vm := range vms {
+		require.True(t, vm.ranShutdownScript.Load(), "shutdown script must run")
+		require.False(t, vm.stoppedBeforeRun.Load(), "shutdown script must run before the VM is stopped")
+		require.False(t, vm.deletedBeforeRun.Load(), "shutdown script must run before the VM is deleted")
+		require.True(t, vm.stopped.Load())
+		require.True(t, vm.deleted.Load())
+	}
+}

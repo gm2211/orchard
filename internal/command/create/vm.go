@@ -175,7 +175,7 @@ func runCreateVM(cmd *cobra.Command, args []string) error {
 		Memory:       memory,
 		DiskSize:     diskSize,
 		RootDiskOpts: rootDiskOpts,
-		TTLSeconds:   uint64(ttl.Seconds()),
+		TTLSeconds:   ttlSeconds(ttl),
 		VMSpec: v1.VMSpec{
 			OS:                   vmOS,
 			Arch:                 vmArch,
@@ -267,4 +267,14 @@ func runCreateVM(cmd *cobra.Command, args []string) error {
 	}
 
 	return client.VMs().Create(cmd.Context(), vm)
+}
+
+// ttlSeconds is ttl in whole seconds, rounded up: the API counts TTLs in seconds and reads 0 as
+// "no TTL", so a positive --ttl below a second must not become an unlimited lifetime.
+func ttlSeconds(ttl time.Duration) uint64 {
+	if ttl <= 0 {
+		return 0
+	}
+
+	return uint64((ttl + time.Second - 1) / time.Second)
 }

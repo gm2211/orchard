@@ -29,3 +29,20 @@ func TestGuestAgentTransportOnlyForTart(t *testing.T) {
 	require.False(t, syntheticWorker.capabilities().Has(v1.WorkerCapabilityGuestAgentTransport))
 	require.Nil(t, syntheticWorker.vmDialer(odn))
 }
+
+func TestGuestAgentTransportRefusesUDPEndpoints(t *testing.T) {
+	vm := &shutdownScriptTestVM{resource: v1.VM{Meta: v1.Meta{Name: "vm"}}}
+	target := v1.ConnectionTarget{VM: &v1.ConnectionTargetVM{Port: 53}}
+
+	guestAgentWorker := &Worker{runtime: runtime.NewTart(0)}
+	WithGuestAgentTransport()(guestAgentWorker)
+	_, err := guestAgentWorker.endpointBinder(vm)(target, v1.EndpointProtocolUDP)
+	require.ErrorIs(t, err, errGuestAgentUDP)
+	_, err = guestAgentWorker.endpointBinder(vm)(target, v1.EndpointProtocolTCP)
+	require.NoError(t, err)
+
+	// Over the network UDP keeps working
+	networkWorker := &Worker{runtime: runtime.NewTart(0)}
+	_, err = networkWorker.endpointBinder(vm)(target, v1.EndpointProtocolUDP)
+	require.NoError(t, err)
+}

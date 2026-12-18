@@ -8,6 +8,7 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"sync"
 	"time"
 
 	goruntime "runtime"
@@ -240,6 +241,16 @@ func (backoff *rpcWatchReconnectBackoff) reset() {
 
 func (worker *Worker) Close() error {
 	var result error
+
+	// A worker shutting down deletes its VMs, so their shutdown scripts run first, as they do
+	// for every other deletion. They run side by side: each is bounded by its own timeout, and
+	// exiting should take the longest of them, not their sum.
+	var shutdownScripts sync.WaitGroup
+	for _, vm := range worker.vmm.List() {
+		shutdownScripts.Go(func() { worker.runShutdownScript(vm) })
+	}
+	shutdownScripts.Wait()
+
 	for _, vm := range worker.vmm.List() {
 		<-vm.Stop()
 	}
@@ -500,7 +511,30 @@ func (worker *Worker) usesGuestAgentTransport() bool {
 // Guest Agent relay with the guest agent transport, otherwise the worker's dialer (nil means
 // the standard network dialer).
 //
+// errGuestAgentUDP is the status of a UDP endpoint on a worker that reaches its VMs through the
+// Tart Guest Agent, whose relay carries only TCP.
+//
 //nolint:ireturn // the worker's own dialer is an interface
+var errGuestAgentUDP = errors.New("UDP endpoints are not supported with --guest-agent-transport")
+
+// endpointBinder binds vm's endpoints to its ports. With the guest agent transport a UDP endpoint
+// is refused when it's bound, so it reports a failure instead of listening for traffic it could
+// never forward.
+func (worker *Worker) endpointBinder(vm vmmanager.VM) endpoint.BindTarget {
+	bind := endpoint.NewVMTargetBinder(vm.IP, worker.vmDialer(vm.OnDiskName()))
+	if !worker.usesGuestAgentTransport() {
+		return bind
+	}
+
+	return func(target v1.ConnectionTarget, protocol v1.EndpointProtocol) (endpoint.Dial, error) {
+		if protocol == v1.EndpointProtocolUDP {
+			return nil, errGuestAgentUDP
+		}
+
+		return bind(target, protocol)
+	}
+}
+
 func (worker *Worker) vmDialer(odn ondiskname.OnDiskName) dialer.Dialer {
 	if worker.usesGuestAgentTransport() {
 		return tart.GuestAgentDialer(odn.String())
@@ -914,10 +948,7 @@ func (worker *Worker) reconcileEndpoints(
 		desired = nil
 	}
 
-	observed := vm.EndpointSet().Reconcile(
-		desired,
-		endpoint.NewVMTargetBinder(vm.IP, worker.vmDialer(vm.OnDiskName())),
-	)
+	observed := vm.EndpointSet().Reconcile(desired, worker.endpointBinder(vm))
 
 	if slices.Equal(vmResource.ObservedEndpoints, observed) {
 		return false

@@ -16,11 +16,32 @@ import (
 	"github.com/cirruslabs/orchard/internal/dialer"
 )
 
-// guestAgentRelay runs inside the guest and joins its standard streams to 127.0.0.1:$1. It
-// prefers nc and falls back to bash's /dev/tcp, so neither has to be installed for the other.
+// guestAgentRelay runs inside the guest and joins its standard streams to 127.0.0.1:$1 ($2 is
+// guestAgentPerlRelay).
+//
+// It prefers perl (every macOS guest has /usr/bin/perl): standard input's EOF becomes a
+// shutdown(SHUT_WR) on the socket, so a client that half-closes after its request still gets the
+// response, and the relay exits as soon as the guest's service closes the socket, so the host
+// reads EOF then. Without perl it uses nc, and then bash's /dev/tcp, which can't half-close; the
+// bash relay still ends standard output when the service closes (its reader is the only holder).
 const guestAgentRelay = `p="$1"
+if command -v perl >/dev/null 2>&1; then exec perl -e "$2" "$p"; fi
 if command -v nc >/dev/null 2>&1; then exec nc 127.0.0.1 "$p"; fi
-exec bash -c 'exec 3<>"/dev/tcp/127.0.0.1/$1" || exit 1; cat <&3 & cat >&3; wait' bash "$p"`
+exec bash -c 'exec 3<>"/dev/tcp/127.0.0.1/$1" || exit 1; cat <&3 & exec >&-; cat >&3' bash "$p"`
+
+// guestAgentPerlRelay is the perl relay: a child copies the socket to standard output, the parent
+// copies standard input to the socket and then shuts down its write side. The parent exits when
+// the child does, so the relay's standard output closes once the guest's service closes.
+const guestAgentPerlRelay = `use strict; use IO::Socket::INET;
+my $s = IO::Socket::INET->new(PeerAddr => "127.0.0.1", PeerPort => $ARGV[0], Proto => "tcp")
+  or die "connect to 127.0.0.1:$ARGV[0]: $!\n";
+my $pid = fork(); die "fork: $!\n" unless defined $pid;
+sub copy { my ($in, $out) = @_; my $b;
+  while (1) { my $n = sysread($in, $b, 65536); return unless $n;
+    my $o = 0; while ($o < $n) { my $w = syswrite($out, $b, $n - $o, $o); return unless defined $w; $o += $w } } }
+if ($pid == 0) { close STDIN; copy($s, \*STDOUT); exit 0 }
+close STDOUT; $SIG{CHLD} = sub { exit 0 };
+copy(\*STDIN, $s); shutdown($s, 1); waitpid($pid, 0); exit 0;`
 
 // guestAgentStderrLimit caps how much of the relay's standard error a connection keeps for its
 // error message.
@@ -78,7 +99,7 @@ func dialGuestAgent(ctx context.Context, tartCommand, vmName, network, addr stri
 	// The relay outlives ctx's cancellation, which only bounds dialing: Close is what ends it
 	//nolint:gosec // the command is fixed and the port was parsed as a number
 	cmd := exec.CommandContext(context.WithoutCancel(ctx), tartCommand, "exec", "-i", vmName,
-		"/bin/sh", "-c", guestAgentRelay, "sh", strconv.FormatUint(port, 10))
+		"/bin/sh", "-c", guestAgentRelay, "sh", strconv.FormatUint(port, 10), guestAgentPerlRelay)
 
 	conn := &guestAgentConn{
 		vmName: vmName,
@@ -165,6 +186,12 @@ func (conn *guestAgentConn) relayError() error {
 
 func (conn *guestAgentConn) Write(b []byte) (int, error) {
 	return conn.stdin.Write(b)
+}
+
+// CloseWrite ends the relay's standard input, which the guest's relay turns into a half-close
+// of its socket, so the proxy keeps reading the response of a client that half-closed.
+func (conn *guestAgentConn) CloseWrite() error {
+	return conn.stdin.Close()
 }
 
 func (conn *guestAgentConn) Close() error {
