@@ -119,6 +119,14 @@ func (server *SSHServer) passwordCallback(connMetadata ssh.ConnMetadata, passwor
 				connMetadata.User(), v1.ServiceAccountRoleComputeWrite, v1.ServiceAccountRoleComputeConnect)
 		}
 
+		// A direct TCP/IP channel reaches whichever VM the client names, on any worker, so a
+		// worker's own credential may not sign in here at all (the HTTP exec and port-forward
+		// routes refuse it the same way).
+		if serviceAccount.WorkerRestricted() {
+			return fmt.Errorf("authorization failed for user %q: a worker account cannot use "+
+				"the SSH listener", connMetadata.User())
+		}
+
 		return nil
 	}); err != nil {
 		return nil, err

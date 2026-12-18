@@ -173,7 +173,8 @@ jobs:
   land:
     name: Merge the sync pull request
     needs: [merge, ci]
-    if: needs.merge.outputs.status == 'clean'
+    # always(): a CI job that timed out or errored must still be reported, never skipped.
+    if: always() && (needs.merge.result != 'success' || needs.merge.outputs.status == 'clean')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -188,6 +189,8 @@ jobs:
           SHA: ${{ needs.merge.outputs.sha }}
           PR: ${{ needs.merge.outputs.pr }}
           CONCLUSION: ${{ needs.ci.outputs.conclusion }}
+          MERGE_RESULT: ${{ needs.merge.result }}
+          CI_RESULT: ${{ needs.ci.result }}
         run: |
           set -euo pipefail
           # One open sync-upstream issue at a time: comment on it if it exists, else open it.
@@ -203,11 +206,16 @@ jobs:
             fi
           }
           run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-          if [ "$CONCLUSION" = success ]; then
+          if [ "$MERGE_RESULT" != success ]; then
+            export GH_TOKEN="$ISSUE_TOKEN"
+            gh_issue "$(printf 'The upstream sync job ended %s before it could merge or report.\n\nRun: %s' "$MERGE_RESULT" "$run_url")"
+            exit 0
+          fi
+          if [ "$CI_RESULT" = success ] && [ "$CONCLUSION" = success ]; then
             # sha pins the merge to the commit CI passed on.
             gh api -X PUT "repos/$GITHUB_REPOSITORY/pulls/$PR/merge" -f merge_method=merge -f sha="$SHA"
             exit 0
           fi
           export GH_TOKEN="$ISSUE_TOKEN"
-          gh_issue "$(printf 'CI on the upstream sync (#%s, %s) ended %s, so it was not merged.\n\nRun: %s' "$PR" "${SHA:0:12}" "${CONCLUSION:-unknown}" "$run_url")"
+          gh_issue "$(printf 'CI on the upstream sync (#%s, %s) ended %s (CI job: %s), so it was not merged.\n\nRun: %s' "$PR" "${SHA:0:12}" "${CONCLUSION:-unknown}" "$CI_RESULT" "$run_url")"
         shell: bash

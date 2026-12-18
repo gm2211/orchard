@@ -106,10 +106,7 @@ func (controller *Controller) authorizeGRPCWorkerWatch(ctx context.Context, work
 // account may act on its own worker and on the VMs assigned to it, and on nothing else. An
 // account with compute:read (the control plane's) is never restricted.
 func workerRestricted(account *v1.ServiceAccount) bool {
-	if account == nil || serviceAccountHasRole(account, v1.ServiceAccountRoleComputeRead) {
-		return false
-	}
-	return account.WorkerName != "" || strings.HasPrefix(account.Name, "grove-worker-")
+	return account.WorkerRestricted()
 }
 
 func workerScopeDenied(format string, args ...any) responder.Responder {
