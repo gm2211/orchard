@@ -1,37 +1,132 @@
-package tart //nolint:testpackage // exercises the unexported dialer with a fake tart command
+package tart //nolint:testpackage // exercises the unexported dialer with a fake guest agent
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/rand"
+	"errors"
 	"io"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
+	guestagent "github.com/cirruslabs/tart-guest-agent/pkg/v1"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 )
 
 const testNetwork = "tcp"
 
-// fakeTart stands in for "tart exec -i <vm> <command>...": it runs the command on this host,
-// with PATH set to relayPath when that's not empty.
-func fakeTart(t *testing.T, relayPath string) string {
+// fakeGuestAgent stands in for the Tart Guest Agent behind a VM's control socket: it runs the
+// command on this host, with PATH set to relayPath when that's not empty.
+type fakeGuestAgent struct {
+	guestagent.UnimplementedAgentServer
+
+	relayPath string
+}
+
+func (agent *fakeGuestAgent) Exec(stream guestagent.Agent_ExecServer) error {
+	request, err := stream.Recv()
+	if err != nil {
+		return err
+	}
+
+	command := request.GetCommand()
+	//nolint:gosec // the fake agent runs the relay the test asked for
+	cmd := exec.CommandContext(stream.Context(), command.GetName(), command.GetArgs()...)
+	if agent.relayPath != "" {
+		cmd.Env = []string{"PATH=" + agent.relayPath}
+	}
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+
+	var sendMtx sync.Mutex
+	cmd.Stdout = writerFunc(func(data []byte) error {
+		sendMtx.Lock()
+		defer sendMtx.Unlock()
+
+		return stream.Send(&guestagent.ExecResponse{Type: &guestagent.ExecResponse_StandardOutput{
+			StandardOutput: &guestagent.IOChunk{Data: data},
+		}})
+	})
+	cmd.Stderr = writerFunc(func(data []byte) error {
+		sendMtx.Lock()
+		defer sendMtx.Unlock()
+
+		return stream.Send(&guestagent.ExecResponse{Type: &guestagent.ExecResponse_StandardError{
+			StandardError: &guestagent.IOChunk{Data: data},
+		}})
+	})
+
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+
+	go func() {
+		defer stdin.Close()
+
+		for {
+			request, err := stream.Recv()
+			if err != nil {
+				return
+			}
+
+			if _, err := stdin.Write(request.GetStandardInput().GetData()); err != nil {
+				return
+			}
+		}
+	}()
+
+	var exitError *exec.ExitError
+	if err := cmd.Wait(); err != nil && !errors.As(err, &exitError) {
+		return err
+	}
+
+	return stream.Send(&guestagent.ExecResponse{Type: &guestagent.ExecResponse_Exit_{
+		Exit: &guestagent.ExecResponse_Exit{Code: int32(cmd.ProcessState.ExitCode())},
+	}})
+}
+
+type writerFunc func(data []byte) error
+
+func (fn writerFunc) Write(data []byte) (int, error) {
+	if err := fn(bytes.Clone(data)); err != nil {
+		return 0, err
+	}
+
+	return len(data), nil
+}
+
+// fakeControlSocket serves a fakeGuestAgent and returns its control socket.
+func fakeControlSocket(t *testing.T, relayPath string) string {
 	t.Helper()
 
-	path := filepath.Join(t.TempDir(), "tart")
-	script := "#!/bin/sh\n" +
-		"[ \"$1 $2\" = \"exec -i\" ] || { echo \"unexpected arguments: $*\" >&2; exit 2; }\n" +
-		"shift 3\n"
-	if relayPath != "" {
-		script += "PATH=" + relayPath + "; export PATH\n"
-	}
-	script += "exec \"$@\"\n"
-	//nolint:gosec // the fake tart has to be executable
-	require.NoError(t, os.WriteFile(path, []byte(script), 0o700))
+	var listenConfig net.ListenConfig
+
+	path := filepath.Join(t.TempDir(), "control.sock")
+	//nolint:usetesting // t.TempDir() can be too long to bind a socket in
+	short, err := os.MkdirTemp("/tmp", "orchard-test-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(short) })
+
+	listener, err := listenConfig.Listen(context.Background(), "unix", filepath.Join(short, "s"))
+	require.NoError(t, err)
+	require.NoError(t, os.Symlink(filepath.Join(short, "s"), path))
+
+	server := grpc.NewServer()
+	guestagent.RegisterAgentServer(server, &fakeGuestAgent{relayPath: relayPath})
+
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(server.Stop)
 
 	return path
 }
@@ -117,10 +212,10 @@ func TestGuestAgentDialerRelaysToGuestLoopback(t *testing.T) {
 	for name, relayPath := range cases {
 		t.Run(name, func(t *testing.T) {
 			port := echoServer(t)
-			tart := fakeTart(t, relayPath(t))
+			socket := fakeControlSocket(t, relayPath(t))
 
 			// The host part is ignored: the relay always dials the guest's loopback
-			conn, err := dialGuestAgent(context.Background(), tart, "vm-1", testNetwork,
+			conn, err := dialGuestAgent(context.Background(), socket, "vm-1", testNetwork,
 				net.JoinHostPort("192.168.64.49", strconv.Itoa(port)))
 			require.NoError(t, err)
 			defer conn.Close()
@@ -147,9 +242,9 @@ func TestGuestAgentDialerReportsRelayFailure(t *testing.T) {
 	listener, port := listenLoopback(t)
 	require.NoError(t, listener.Close())
 
-	tart := fakeTart(t, pathWithout(t, "bash", "cat"))
+	socket := fakeControlSocket(t, pathWithout(t, "bash", "cat"))
 
-	conn, err := dialGuestAgent(context.Background(), tart, "vm-1", testNetwork,
+	conn, err := dialGuestAgent(context.Background(), socket, "vm-1", testNetwork,
 		net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
 	require.NoError(t, err)
 	defer conn.Close()
@@ -168,7 +263,7 @@ func TestGuestAgentDialerRejectsBadAddresses(t *testing.T) {
 		{testNetwork, "127.0.0.1:0", "invalid port"},
 		{testNetwork, "127.0.0.1:22;reboot", "invalid port"},
 	} {
-		_, err := dialGuestAgent(context.Background(), "/nonexistent/tart", "vm-1", tc.network, tc.addr)
+		_, err := dialGuestAgent(context.Background(), "/nonexistent/control.sock", "vm-1", tc.network, tc.addr)
 		require.ErrorIs(t, err, ErrGuestAgentTransport)
 		require.Contains(t, err.Error(), tc.want, "%s %s", tc.network, tc.addr)
 	}
@@ -176,9 +271,9 @@ func TestGuestAgentDialerRejectsBadAddresses(t *testing.T) {
 
 func TestGuestAgentConnCloseEndsRelay(t *testing.T) {
 	port := echoServer(t)
-	tart := fakeTart(t, pathWithout(t, "bash", "cat"))
+	socket := fakeControlSocket(t, pathWithout(t, "bash", "cat"))
 
-	conn, err := dialGuestAgent(context.Background(), tart, "vm-1", testNetwork,
+	conn, err := dialGuestAgent(context.Background(), socket, "vm-1", testNetwork,
 		net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
 	require.NoError(t, err)
 
@@ -191,7 +286,7 @@ func TestGuestAgentConnCloseEndsRelay(t *testing.T) {
 	select {
 	case <-relay.done:
 	case <-time.After(10 * time.Second):
-		t.Fatal("tart exec still running after Close")
+		t.Fatal("the relay is still running after Close")
 	}
 }
 
@@ -264,7 +359,7 @@ func TestGuestAgentConnHalfCloseKeepsTheResponse(t *testing.T) {
 	}
 
 	port := requestThenResponseServer(t)
-	conn, err := dialGuestAgent(context.Background(), fakeTart(t, ""), "vm-1", testNetwork,
+	conn, err := dialGuestAgent(context.Background(), fakeControlSocket(t, ""), "vm-1", testNetwork,
 		net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
 	require.NoError(t, err)
 	defer conn.Close()
@@ -287,7 +382,7 @@ func TestGuestAgentConnEndsWhenTheGuestCloses(t *testing.T) {
 	for name, relayPath := range relayCases(t) {
 		t.Run(name, func(t *testing.T) {
 			port := closingServer(t)
-			conn, err := dialGuestAgent(context.Background(), fakeTart(t, relayPath), "vm-1", testNetwork,
+			conn, err := dialGuestAgent(context.Background(), fakeControlSocket(t, relayPath), "vm-1", testNetwork,
 				net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
 			require.NoError(t, err)
 			defer conn.Close()
@@ -300,4 +395,46 @@ func TestGuestAgentConnEndsWhenTheGuestCloses(t *testing.T) {
 			require.Equal(t, "bye\n", string(response))
 		})
 	}
+}
+
+// TestGuestAgentConnCarriesBigTransfersBothWays sends more than "tart exec" survived (its connection
+// broke 10 to 30 MB into every copy) while as much comes back.
+func TestGuestAgentConnCarriesBigTransfersBothWays(t *testing.T) {
+	listener, port := listenLoopback(t)
+	defer listener.Close()
+
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		_, _ = io.Copy(conn, conn)
+	}()
+
+	conn, err := dialGuestAgent(context.Background(), fakeControlSocket(t, ""), "vm-1", testNetwork,
+		net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	require.NoError(t, err)
+	defer conn.Close()
+
+	require.NoError(t, conn.SetDeadline(time.Now().Add(time.Minute)))
+
+	sent := make([]byte, 64<<20)
+	_, err = rand.Read(sent)
+	require.NoError(t, err)
+
+	go func() { _, _ = conn.Write(sent) }()
+
+	received := make([]byte, len(sent))
+	_, err = io.ReadFull(conn, received)
+	require.NoError(t, err)
+	require.True(t, bytes.Equal(sent, received), "the data came back changed")
+}
+
+func TestGuestAgentDialerReportsAnUnreachableAgent(t *testing.T) {
+	_, err := dialGuestAgent(context.Background(), filepath.Join(t.TempDir(), "control.sock"), "vm-1",
+		testNetwork, "127.0.0.1:22")
+	require.ErrorIs(t, err, ErrGuestAgentTransport)
+	require.ErrorContains(t, err, "to vm-1 port 22")
 }

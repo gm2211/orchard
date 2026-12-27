@@ -537,7 +537,7 @@ func (worker *Worker) endpointBinder(vm vmmanager.VM) endpoint.BindTarget {
 
 func (worker *Worker) vmDialer(odn ondiskname.OnDiskName) dialer.Dialer {
 	if worker.usesGuestAgentTransport() {
-		return tart.GuestAgentDialer(odn.String())
+		return tart.GuestAgentDialer(odn)
 	}
 
 	return worker.dialer
