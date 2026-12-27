@@ -4,6 +4,7 @@ import (
 	"crypto/tls"
 	"time"
 
+	v1 "github.com/cirruslabs/orchard/pkg/resource/v1"
 	"go.uber.org/zap"
 	"golang.org/x/crypto/ssh"
 )
@@ -51,6 +52,15 @@ func WithInsecureAuthDisabled() Option {
 func WithInsecureAllowHostDirs() Option {
 	return func(controller *Controller) {
 		controller.insecureAllowHostDirs = true
+	}
+}
+
+// WithHostDirPolicies allows hostDirs matching any of the policies, in addition to the ones in
+// the cluster settings. They are set by whoever starts the controller, are never written to the
+// cluster settings, and end with the process.
+func WithHostDirPolicies(policies ...v1.HostDirPolicy) Option {
+	return func(controller *Controller) {
+		controller.hostDirPolicies = append(controller.hostDirPolicies, policies...)
 	}
 }
 

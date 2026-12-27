@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -656,6 +657,8 @@ func (controller *Controller) validateHostDirs(hostDirs []v1.HostDir) responder.
 		return responder.Code(http.StatusInternalServerError)
 	}
 
+	policies := slices.Concat(controller.hostDirPolicies, clusterSettings.HostDirPolicies)
+
 	for _, hostDir := range hostDirs {
 		if hostDir.Name == "" {
 			return responder.JSON(http.StatusBadRequest,
@@ -667,7 +670,7 @@ func (controller *Controller) validateHostDirs(hostDirs []v1.HostDir) responder.
 				NewErrorResponse("hostDir volume's \"path\" field cannot be empty"))
 		}
 
-		if !lo.SomeBy(clusterSettings.HostDirPolicies, func(hostDirPolicy v1.HostDirPolicy) bool {
+		if !lo.SomeBy(policies, func(hostDirPolicy v1.HostDirPolicy) bool {
 			return hostDirPolicy.Validate(hostDir.Path, hostDir.ReadOnly)
 		}) {
 			return responder.JSON(http.StatusBadRequest, NewErrorResponse("host directory %q is disallowed "+
