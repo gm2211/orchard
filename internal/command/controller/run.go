@@ -16,6 +16,7 @@ import (
 	"github.com/cirruslabs/orchard/internal/controller"
 	"github.com/cirruslabs/orchard/internal/netconstants"
 	"github.com/cirruslabs/orchard/internal/orchardhome"
+	v1 "github.com/cirruslabs/orchard/pkg/resource/v1"
 	"github.com/gin-gonic/gin"
 	"github.com/spf13/cobra"
 	"go.uber.org/zap"
@@ -31,6 +32,7 @@ var debug bool
 var noTLS bool
 var sshNoClientAuth bool
 var insecureAllowHostDirs bool
+var hostDirPoliciesRaw []string
 var experimentalRPCV2 bool
 var noExperimentalRPCV2 bool
 var experimentalPingInterval time.Duration
@@ -77,6 +79,10 @@ func newRunCommand() *cobra.Command {
 			"thus only authenticating on the target worker/VM's SSH server")
 	cmd.Flags().BoolVar(&insecureAllowHostDirs, "insecure-allow-host-dirs", false,
 		"allow unsafe path-based local host directory sharing")
+	cmd.Flags().StringSliceVar(&hostDirPoliciesRaw, "host-dir-policies", []string{},
+		"comma-separated list of hostDir policies to allow in addition to the ones in the cluster settings, "+
+			"each containing an allowed path prefix and an optional \":ro\" modifier to only allow read-only mounts "+
+			"for that path prefix (requires --insecure-allow-host-dirs)")
 	cmd.Flags().BoolVar(&experimentalRPCV2, "experimental-rpc-v2", false,
 		"enable experimental RPC v2 (https://github.com/cirruslabs/orchard/issues/235)")
 	_ = cmd.Flags().MarkHidden("experimental-rpc-v2")
@@ -171,6 +177,12 @@ func runController(cmd *cobra.Command, args []string) (err error) {
 	if insecureAllowHostDirs {
 		controllerOpts = append(controllerOpts, controller.WithInsecureAllowHostDirs())
 	}
+
+	hostDirPolicies, err := parseHostDirPolicies(hostDirPoliciesRaw, insecureAllowHostDirs)
+	if err != nil {
+		return err
+	}
+	controllerOpts = append(controllerOpts, controller.WithHostDirPolicies(hostDirPolicies...))
 
 	if workersStartPaused {
 		controllerOpts = append(controllerOpts, controller.WithWorkersStartPaused())
@@ -298,4 +310,23 @@ func createBootstrapContext(
 	}
 
 	return nil
+}
+
+func parseHostDirPolicies(raw []string, allowHostDirs bool) ([]v1.HostDirPolicy, error) {
+	if len(raw) != 0 && !allowHostDirs {
+		return nil, fmt.Errorf("--host-dir-policies requires --insecure-allow-host-dirs")
+	}
+
+	var policies []v1.HostDirPolicy
+
+	for _, policyRaw := range raw {
+		policy, err := v1.NewHostDirPolicyFromString(policyRaw)
+		if err != nil {
+			return nil, err
+		}
+
+		policies = append(policies, policy)
+	}
+
+	return policies, nil
 }

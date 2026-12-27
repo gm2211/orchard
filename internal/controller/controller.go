@@ -47,6 +47,7 @@ type Controller struct {
 	httpServer                         *http.Server
 	insecureAuthDisabled               bool
 	insecureAllowHostDirs              bool
+	hostDirPolicies                    []v1.HostDirPolicy
 	scheduler                          *scheduler.Scheduler
 	store                              storepkg.Store
 	logger                             *zap.SugaredLogger
